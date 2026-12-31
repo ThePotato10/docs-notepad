@@ -5,11 +5,16 @@
   const noteKey = (id) => `doc:${id}`;
   const UI_KEY = 'ui';
   const HIGHLIGHT = '#fff2a8';
+  const DEFAULT_HEIGHT = 0.5; // share of the space beside the doc
+  const MIN_HEIGHT = 160;     // px
 
   let host = null, root = null, panel = null, tab = null, editor = null;
   let statusEl = null, toastEl = null, quoteBtn = null;
   let docId = getDocId();
   let collapsed = false;
+  let heightFrac = DEFAULT_HEIGHT;
+  let area = { bottom: 0, height: 0 }; // space available to the panel, set by layout()
+  let resizing = false;
   let lastCopied = '';
   let saveTimer = null, toastTimer = null;
   let observer = null;
@@ -70,6 +75,15 @@
       box-shadow: 0 1px 3px rgba(60,64,67,.15), 0 4px 12px rgba(60,64,67,.12);
       overflow: hidden;
     }
+    .resize {
+      position: absolute; top: 0; left: 0; right: 0; height: 8px; z-index: 1;
+      cursor: ns-resize; touch-action: none; user-select: none;
+    }
+    .resize::after {
+      content: ''; position: absolute; top: 3px; left: 50%; width: 32px; height: 3px;
+      margin-left: -16px; border-radius: 2px; background: #dadce0;
+    }
+    .resize:hover::after, .resize.active::after { background: #0b57d0; }
     .head {
       display: flex; align-items: center; gap: 8px;
       padding: 8px 8px 8px 14px; border-bottom: 1px solid #eceff1;
@@ -153,6 +167,7 @@
     root.innerHTML = `
       <style>${CSS}</style>
       <div class="panel hidden">
+        <div class="resize" title="Drag to resize, double-click to reset"></div>
         <div class="head">
           <span class="title">Notes</span>
           <span class="status"></span>
@@ -191,6 +206,8 @@
     root.querySelector('.collapse').addEventListener('click', () => setCollapsed(true));
     tab.addEventListener('click', () => { setCollapsed(false); focusEditorEnd(); });
 
+    setupResize(root.querySelector('.resize'));
+
     const toolbar = root.querySelector('.toolbar');
     toolbar.addEventListener('mousedown', (e) => e.preventDefault()); // keep the text selection
     toolbar.addEventListener('click', (e) => {
@@ -208,7 +225,10 @@
     try { document.execCommand('defaultParagraphSeparator', false, 'p'); } catch (_) {}
 
     chrome.storage.local.get(UI_KEY).then((r) => {
-      setCollapsed(!!(r[UI_KEY] && r[UI_KEY].collapsed), false);
+      const ui = r[UI_KEY] || {};
+      if (ui.heightFrac) heightFrac = ui.heightFrac;
+      layout();
+      setCollapsed(!!ui.collapsed, false);
     }).catch(() => setCollapsed(false, false));
 
     loadNote();
@@ -219,8 +239,9 @@
 
   // Place the panel in the empty space to the right of the page, below Docs' toolbar
   // and left of Docs' side-panel icon strip.
-  // The panel takes the bottom half of that space, so comments in the upper half
-  // and Docs' Find bar (top right) stay visible.
+  // The panel sits at the bottom of that space. By default it takes half, so comments in
+  // the upper half and Docs' Find bar (top right) stay visible; dragging its top edge
+  // changes the share it takes.
   function layout() {
     if (!host) return;
     const ed = document.getElementById('docs-editor') ||
@@ -235,18 +256,51 @@
       }
     }
     const areaHeight = window.innerHeight - bottom - areaTop;
-    let top = areaTop + Math.round(areaHeight / 2);
+    area = { bottom: window.innerHeight - bottom, height: areaHeight };
+    let top = areaTop + Math.round(areaHeight * (1 - heightFrac));
 
     // Never cover the Find bar while it's open.
     const findBottom = findBarBottom();
     if (findBottom) top = Math.max(top, findBottom + 12);
-    top = Math.min(top, window.innerHeight - bottom - 160); // keep at least a usable sliver
+    top = Math.min(top, window.innerHeight - bottom - MIN_HEIGHT); // keep at least a usable sliver
 
     panel.style.top = `${top}px`;
     panel.style.right = `${right}px`;
     panel.style.bottom = `${bottom}px`;
     tab.style.top = `${top}px`;
     tab.style.right = `${right - 16}px`;
+  }
+
+  function setupResize(handle) {
+    let grabOffset = 0, moved = false;
+    handle.addEventListener('mousedown', (e) => e.preventDefault()); // keep the text selection
+    handle.addEventListener('mousemove', (e) => e.stopPropagation());
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      grabOffset = e.clientY - panel.getBoundingClientRect().top;
+      moved = false;
+      resizing = true;
+      handle.classList.add('active');
+      handle.setPointerCapture(e.pointerId); // keep tracking outside the panel
+    });
+    handle.addEventListener('pointermove', (e) => {
+      e.stopPropagation();
+      if (!resizing || area.height <= 0) return;
+      const height = Math.max(MIN_HEIGHT, area.bottom - (e.clientY - grabOffset));
+      heightFrac = Math.min(1, height / area.height);
+      moved = true;
+      layout();
+    });
+    handle.addEventListener('lostpointercapture', () => {
+      resizing = false;
+      handle.classList.remove('active');
+      if (moved) saveUI();
+    });
+    handle.addEventListener('dblclick', () => {
+      heightFrac = DEFAULT_HEIGHT;
+      layout();
+      saveUI();
+    });
   }
 
   function findBarBottom() {
@@ -275,7 +329,11 @@
     collapsed = value;
     panel.classList.toggle('hidden', collapsed);
     tab.classList.toggle('hidden', !collapsed);
-    if (persist) safeStorage(() => chrome.storage.local.set({ [UI_KEY]: { collapsed } }));
+    if (persist) saveUI();
+  }
+
+  function saveUI() {
+    safeStorage(() => chrome.storage.local.set({ [UI_KEY]: { collapsed, heightFrac } }));
   }
 
   // ---------- Saving and loading ----------
@@ -322,9 +380,12 @@
     safeStorage(() => op.then(() => setStatus('Saved')));
   }
 
-  // Keep two tabs of the same doc in step.
-  chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !editor || !docId) return;
+  // Keep the panel height in step across tabs, and the notes across tabs of the same doc.
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'local' || !editor) return;
+    const ui = changes[UI_KEY] && changes[UI_KEY].newValue;
+    if (ui && ui.heightFrac && !resizing) { heightFrac = ui.heightFrac; layout(); }
+    if (!docId) return;
     const change = changes[noteKey(docId)];
     if (!change || root.activeElement === editor) return;
     const html = change.newValue ? change.newValue.html : '';

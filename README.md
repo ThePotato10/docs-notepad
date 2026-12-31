@@ -13,6 +13,7 @@ After you change any file here, click the reload icon on the extension's card, t
 ## Use
 
 - **Show/hide:** the › button, the "Notes" tab on the right edge, the extension's toolbar icon, or **Alt/⌥+Shift+N**. You can change the shortcut at `chrome://extensions/shortcuts`.
+- **Resize:** drag the top edge of the notepad up or down. The height is remembered for all documents; double-click the edge to reset it.
 - **Formatting:** toolbar buttons, plus ⌘/Ctrl+B / I / U, ⌘/Ctrl+Alt+1 for a section header, and ⌘/Ctrl+Shift+8 for bullets.
 - **Quotes:** select text in the doc and press ⌘/Ctrl+C. The **❝ Quote** button lights up; click it to add the text as a quote. Click a quote to jump to it in the doc (this opens Docs' Find bar; press Esc to close it). Hover a quote and click × to remove it.
 
